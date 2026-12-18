@@ -1,7 +1,11 @@
 EMACS ?= emacs
-# Load installed ELPA packages (websocket, treemacs) for compilation/tests.
+# Put installed ELPA packages (websocket, treemacs) on the load path, but
+# load none of their autoloads: like the async native compiler, so a
+# missing `require' shows up as a warning here too.
 BATCH = $(EMACS) -Q --batch -L . \
-	--eval "(progn (require 'package) (package-initialize))"
+	--eval "(progn (require 'package) (package-initialize t) \
+	          (dolist (p package-alist) \
+	            (add-to-list 'load-path (package-desc-dir (cadr p)))))"
 
 SRCS = rockmacs.el rockmacs-auth.el rockmacs-http.el rockmacs-store.el \
        rockmacs-ddp.el rockmacs-render.el rockmacs-room.el rockmacs-tree.el \
@@ -9,7 +13,7 @@ SRCS = rockmacs.el rockmacs-auth.el rockmacs-http.el rockmacs-store.el \
 
 .PHONY: all compile native test clean autoloads
 
-all: compile test
+all: autoloads compile test
 
 compile:
 	$(BATCH) --eval "(setq byte-compile-error-on-warn t)" \

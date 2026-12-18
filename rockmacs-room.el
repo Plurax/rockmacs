@@ -65,6 +65,7 @@
   "C-c C-g"    '("cancel edit" . rockmacs-room-cancel-edit)
   "C-c C-k"    '("delete message" . rockmacs-room-delete)
   "C-c C-a"    '("upload file" . rockmacs-room-upload)
+  "<remap> <yank>" #'rockmacs-room-yank
   "C-c C-o"    '("load older messages" . rockmacs-room-load-older)
   "C-c C-w"    '("copy message link" . rockmacs-room-copy-link)
   "C-c C-b"    '("switch room" . rockmacs-switch-room)
@@ -99,6 +100,7 @@ Emoji completion then pops up while typing, e.g. after \":th\"."
   (add-hook 'post-command-hook #'rockmacs-room--post-command nil t)
   (add-hook 'after-change-functions #'rockmacs-room--after-change nil t)
   (add-hook 'completion-at-point-functions #'rockmacs-emoji-completion-at-point nil t)
+  (yank-media-handler "image/.*" #'rockmacs-room--yank-media-image)
   (when (and rockmacs-room-use-corfu (fboundp 'corfu-mode))
     (corfu-mode 1)))
 
@@ -159,21 +161,20 @@ Emoji completion then pops up while typing, e.g. after \":th\"."
 (defun rockmacs-open-room (rid &optional tmid action)
   "Open the buffer for room RID (thread TMID), display it with ACTION."
   (let ((buf (rockmacs-room-buffer rid tmid)))
-    (unless buf
+    (if buf
+        ;; buffer kept across a reconnect: its messages are no longer loaded
+        (with-current-buffer buf
+          (unless (or rockmacs-room--loading (rockmacs-room--loaded-p))
+            (rockmacs-room--reload)))
       (setq buf (generate-new-buffer
                  (format "*rc: %s%s*" (rockmacs-store-room-name rid)
                          (if tmid " (thread)" ""))))
       (with-current-buffer buf
         (rockmacs-room--setup rid tmid)
         (rockmacs-room--redraw)
-        (if tmid
-            (rockmacs-room--fetch-thread)
-          (unless (rockmacs-store-messages rid)
-            (rockmacs-room-load-older)))))
-    ;; buffer kept across a reconnect: its messages are no longer loaded
-    (unless (rockmacs-store-messages rid)
-      (with-current-buffer buf
-        (unless rockmacs-room--loading (rockmacs-room--reload))))
+        (cond (tmid (rockmacs-room--fetch-thread))
+              ;; live messages may be there already, history not yet
+              ((not (rockmacs-room--loaded-p)) (rockmacs-room-load-older)))))
     (let ((win (display-buffer buf action)))
       (when win
         (select-window win)
@@ -347,6 +348,15 @@ Called when an image changes the height of the log."
 
 ;;;; History
 
+(defun rockmacs-room--loaded-p ()
+  "Non-nil if the store holds what the current buffer shows.
+For a room, a page of its history was fetched; for a thread, its
+first message is known."
+  (if rockmacs-room-tmid
+      (rockmacs-store-message rockmacs-room-rid rockmacs-room-tmid)
+    (when-let* ((h (gethash rockmacs-room-rid rockmacs-store-histories)))
+      (rockmacs-history-loaded h))))
+
 (defun rockmacs-room--history-endpoint (rid)
   "Return the legacy history endpoint for RID."
   (pcase (rockmacs-store-room-type rid)
@@ -375,7 +385,8 @@ Called when an image changes the height of the log."
          (lambda (resp)
            (let ((msgs (alist-get 'messages resp)))
              (seq-do (lambda (m) (rockmacs-store-add-message m t)) msgs)
-             (setf (rockmacs-history-cursor h)
+             (setf (rockmacs-history-loaded h) t
+                   (rockmacs-history-cursor h)
                    (alist-get 'previous (alist-get 'cursor resp)))
              (when (or (< (length msgs) rockmacs-history-count)
                        (and new-api (null (rockmacs-history-cursor h))))
@@ -670,16 +681,22 @@ showing each emoji, the message's reactions listed first."
   "Upload FILE to the current room with DESCRIPTION."
   (interactive (list (read-file-name "Upload: " nil nil t)
                      (read-string "Description: ")))
-  (let* ((rid rockmacs-room-rid)
-         (tmid rockmacs-room-tmid)
-         (bytes (with-temp-buffer
-                  (set-buffer-multibyte nil)
-                  (insert-file-contents-literally file)
-                  (buffer-string)))
-         (mime (or (mailcap-file-name-to-mime-type file)
-                   "application/octet-stream"))
-         (name (file-name-nondirectory file))
-         (desc (unless (string-empty-p (or description "")) description)))
+  (rockmacs-room--upload (file-name-nondirectory file)
+                         (with-temp-buffer
+                           (set-buffer-multibyte nil)
+                           (insert-file-contents-literally file)
+                           (buffer-string))
+                         (or (mailcap-file-name-to-mime-type file)
+                             "application/octet-stream")
+                         description))
+
+(defun rockmacs-room--upload (name bytes mime &optional description)
+  "Upload BYTES (unibyte) as file NAME of type MIME with DESCRIPTION.
+The file goes to the current room, or thread in a thread buffer."
+  (let ((rid rockmacs-room-rid)
+        (tmid rockmacs-room-tmid)
+        (desc (unless (string-empty-p (or description "")) description)))
+    (message "Uploading %s..." name)
     (if (rockmacs-version>= "6.8.0")
         (pcase-let ((`(,body . ,ctype)
                      (rockmacs-http-multipart nil "file" name bytes mime)))
@@ -704,6 +721,94 @@ showing each emoji, the message's reactions listed first."
          "POST" (concat "rooms.upload/" rid)
          :raw-body body :content-type ctype
          :callback (lambda (_) (message "Uploaded %s" name)))))))
+
+;;;; Pasting images
+
+(defconst rockmacs-room--image-types '(image/png image/jpeg image/gif image/webp)
+  "Clipboard image types that are uploaded on yank, preferred first.")
+
+(defconst rockmacs-room--text-types
+  '(UTF8_STRING STRING TEXT COMPOUND_TEXT text/plain text/plain\;charset=utf-8)
+  "Clipboard types that mean the clipboard holds text.")
+
+(defun rockmacs-room--clipboard-image ()
+  "Return (MIME . BYTES) of an image on the clipboard, or nil.
+Nil as well when the clipboard also offers text: then yanking that
+text is meant (spreadsheets, for one, add a picture of copied cells).
+Only graphical frames can read images from the clipboard."
+  (when (display-graphic-p)
+    (let ((targets (ignore-errors (gui-get-selection 'CLIPBOARD 'TARGETS))))
+      (when (and (vectorp targets)
+                 (not (seq-intersection targets rockmacs-room--text-types)))
+        (seq-some
+         (lambda (type)
+           (when-let* (((seq-contains-p targets type))
+                       (data (rockmacs-room--clipboard-data type)))
+             (cons (symbol-name type) data)))
+         rockmacs-room--image-types)))))
+
+(defun rockmacs-room--clipboard-data (type)
+  "Return the clipboard contents of TYPE as unibyte bytes, or nil."
+  ;; a `selection-coding-system' set for text would decode the bytes
+  (let* ((selection-coding-system nil)
+         (next-selection-coding-system nil)
+         (data (ignore-errors (gui-get-selection 'CLIPBOARD type))))
+    (when (and (stringp data) (> (length data) 0))
+      (rockmacs-room--unibyte data))))
+
+(defun rockmacs-room--unibyte (data)
+  "Return DATA as a unibyte string of its bytes, or nil if it has none."
+  (if (multibyte-string-p data)
+      (ignore-errors (string-to-unibyte data))
+    data))
+
+(defun rockmacs-room--image-preview (bytes)
+  "Return a string displaying image BYTES that fits the minibuffer, or nil."
+  (let* ((line (frame-char-height))
+         (mini (if (floatp max-mini-window-height)
+                   (* max-mini-window-height (frame-pixel-height))
+                 (* max-mini-window-height line)))
+         (height (min rockmacs-image-max-height (truncate (- mini (* 2 line))))))
+    (when-let* (((display-images-p))
+                ((> height (* 2 line)))
+                (image (ignore-errors
+                         (create-image bytes nil t
+                                       :max-width rockmacs-image-max-width
+                                       :max-height height))))
+      (concat (propertize " " 'display image) "\n"))))
+
+(defun rockmacs-room--paste-image (mime bytes)
+  "Upload image BYTES of type MIME, after showing it with a prompt.
+The prompt asks for a description; \\[keyboard-quit] cancels the upload."
+  (let* ((ext (if (equal mime "image/jpeg") "jpg"
+                (cadr (split-string mime "/"))))
+         (name (format-time-string (concat "Clipboard %Y-%m-%d %H-%M-%S." ext)))
+         (desc (read-string
+                (concat (rockmacs-room--image-preview bytes)
+                        (format "Upload %s (%s), description: "
+                                name (file-size-human-readable (length bytes) 'iec " "))))))
+    (rockmacs-room--upload name bytes mime desc)))
+
+(defun rockmacs-room-yank (&optional arg)
+  "Upload the image on the clipboard, or else yank as `yank' does.
+An image (a screenshot, say) is shown in the minibuffer with a prompt
+for its description.  When the clipboard holds text, or nothing from
+another program, this is `yank' with ARG.  With `select-enable-clipboard'
+off, `yank' ignores the clipboard and so does this: use `yank-media'."
+  (interactive "*P")
+  (if-let* ((select-enable-clipboard)
+            (image (rockmacs-room--clipboard-image)))
+      (rockmacs-room--paste-image (car image) (cdr image))
+    (yank arg)))
+
+;; `delete-selection-mode' replaces the region on yank, as with `yank'
+(put 'rockmacs-room-yank 'delete-selection 'yank)
+
+(defun rockmacs-room--yank-media-image (type data)
+  "Upload image DATA of TYPE: the `yank-media' handler of room buffers."
+  (if-let* ((bytes (rockmacs-room--unibyte data)))
+      (rockmacs-room--paste-image (symbol-name type) bytes)
+    (user-error "Clipboard image could not be read")))
 
 (defun rockmacs-room-previous-message ()
   "Move to the previous message."

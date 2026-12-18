@@ -10,6 +10,9 @@
 
 (require 'treemacs)
 (require 'treemacs-treelib)
+;; `:double-click-action' expands to `treemacs-define-doubleclick-action',
+;; which treelib does not load (only treemacs' package autoloads do)
+(require 'treemacs-mouse-interface)
 (require 'rockmacs)
 (require 'rockmacs-store)
 (require 'rockmacs-tree)

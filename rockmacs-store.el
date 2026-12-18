@@ -43,6 +43,7 @@ KIND is `new', `edit' or `delete'.")
   (order nil)          ; list of message ids, oldest first
   (complete nil)       ; non-nil when the beginning of history is loaded
   (cursor nil)         ; rooms.history "previous" cursor (server >= 8.9)
+  (loaded nil)         ; non-nil once a page of history was fetched
   (last-update nil))   ; float time of the newest update seen
 
 (defun rockmacs-store-reset ()
@@ -148,11 +149,71 @@ Sorted according to `rockmacs-room-sort'."
   "Insert or update ROOM."
   (puthash (alist-get '_id room) room rockmacs-store-rooms))
 
-(defun rockmacs-store-set-presence (username status)
-  "Record STATUS (symbol) for USERNAME."
+(defun rockmacs-store-set-presence (username status &optional quiet)
+  "Record STATUS (symbol) for USERNAME.
+Return non-nil if it changed; run the rooms-changed hook unless QUIET."
   (unless (eq (gethash username rockmacs-store-presence) status)
     (puthash username status rockmacs-store-presence)
-    (run-hooks 'rockmacs-store-rooms-changed-hook)))
+    (unless quiet (run-hooks 'rockmacs-store-rooms-changed-hook))
+    t))
+
+(defun rockmacs-store-dm-partners ()
+  "Return an alist (UID . USERNAME) of one-to-one direct-message partners."
+  (let ((me (rockmacs-account-uid (rockmacs--account))) partners)
+    (maphash
+     (lambda (rid sub)
+       (when (equal (alist-get 't sub) "d")
+         (let* ((uids (alist-get 'uids (gethash rid rockmacs-store-rooms)))
+                (others (if uids
+                            (remove me (append uids nil))
+                          ;; no room record: a 1:1 room id is both user ids
+                          (cond ((string-prefix-p me rid) (list (substring rid (length me))))
+                                ((string-suffix-p me rid) (list (string-remove-suffix me rid)))))))
+           (when (and (= (length others) 1) (not (string-empty-p (car others))))
+             (push (cons (car others) (alist-get 'name sub)) partners)))))
+     rockmacs-store-subscriptions)
+    partners))
+
+(defun rockmacs-store-dm-partner-p (username)
+  "Non-nil if there is a direct-message room with USERNAME."
+  (catch 'found
+    (maphash (lambda (_rid sub)
+               (when (and (equal (alist-get 't sub) "d")
+                          (equal (alist-get 'name sub) username))
+                 (throw 'found t)))
+             rockmacs-store-subscriptions)
+    nil))
+
+(defun rockmacs-store--status-symbol (status)
+  "Map the presence STATUS string of the REST API to a symbol."
+  (pcase status
+    ("online" 'online) ("away" 'away) ("busy" 'busy) (_ 'offline)))
+
+(defun rockmacs-store-fetch-presence (uids)
+  "Fetch and record the presence of users UIDS.
+The server leaves offline users out of its answer."
+  (let ((names (rockmacs-store-dm-partners)))
+    (dolist (chunk (seq-split uids 100))
+      (rockmacs-http-request
+       "GET" "users.presence" :params `((ids . ,(string-join chunk ",")))
+       :callback
+       (lambda (resp)
+         (let ((changed nil) (seen nil))
+           (seq-do (lambda (u)
+                     (push (alist-get '_id u) seen)
+                     (when (rockmacs-store-set-presence
+                            (alist-get 'username u)
+                            (rockmacs-store--status-symbol (alist-get 'status u)) t)
+                       (setq changed t)))
+                   (alist-get 'users resp))
+           (dolist (uid chunk)
+             (when-let* (((not (member uid seen)))
+                         (name (alist-get uid names nil nil #'equal)))
+               (when (rockmacs-store-set-presence name 'offline t)
+                 (setq changed t))))
+           (when changed (run-hooks 'rockmacs-store-rooms-changed-hook))))
+       :errback (lambda (err &rest _)
+                  (message "Rockmacs: presence not available: %s" err))))))
 
 (defun rockmacs-store-sync-rooms (&optional done)
   "Fetch subscriptions and rooms incrementally, then call DONE."

@@ -35,8 +35,10 @@ Otherwise images are buttons that open the image on RET."
   "Maximum height of inline images in pixels."
   :type 'natnum :group 'rockmacs)
 
-(defcustom rockmacs-image-cache-size 300
-  "Number of images kept in memory."
+(defcustom rockmacs-image-cache-bytes (* 32 1024 1024)
+  "Bytes of downloaded images kept in memory for redisplay.
+The oldest images are dropped beyond this.  Images shown in live
+room buffers stay in memory with their buffer either way."
   :type 'natnum :group 'rockmacs)
 
 (defcustom rockmacs-image-max-bytes (* 20 1024 1024)
@@ -50,6 +52,8 @@ Otherwise images are buttons that open the image on RET."
   "URL -> image descriptor, or `failed'.")
 (defvar rockmacs-image--cache-order nil
   "Cached URLs, most recent first (for eviction).")
+(defvar rockmacs-image--cache-used 0
+  "Bytes held by `rockmacs-image--cache'.")
 (defvar rockmacs-image--queue nil "URLs waiting to be fetched.")
 (defvar rockmacs-image--active 0 "Number of running downloads.")
 (defvar rockmacs-image--pending (make-hash-table :test #'equal)
@@ -184,17 +188,28 @@ At most `rockmacs-image--parallel' downloads run at once."
             (rockmacs-image--apply buf url image)
           (rockmacs-image--mark-failed buf url))))))
 
+(defun rockmacs-image--entry-bytes (url entry)
+  "Return the bytes held for URL by cache ENTRY (an image or `failed')."
+  (+ (length url)
+     (if (eq entry 'failed) 0 (length (plist-get (cdr entry) :data)))))
+
+(defun rockmacs-image--cache-drop (url)
+  "Remove URL from the cache."
+  (when-let* ((entry (gethash url rockmacs-image--cache)))
+    (cl-decf rockmacs-image--cache-used (rockmacs-image--entry-bytes url entry))
+    (remhash url rockmacs-image--cache)
+    (setq rockmacs-image--cache-order (delete url rockmacs-image--cache-order))))
+
 (defun rockmacs-image--cache-put (url entry)
-  "Cache ENTRY for URL, evicting the oldest entries."
+  "Cache ENTRY for URL, evicting the oldest entries beyond the byte limit.
+The newest entry is kept even if it alone exceeds the limit."
+  (rockmacs-image--cache-drop url)
   (puthash url entry rockmacs-image--cache)
   (push url rockmacs-image--cache-order)
-  (when (> (length rockmacs-image--cache-order) rockmacs-image-cache-size)
-    (let ((old (last rockmacs-image--cache-order
-                     (- (length rockmacs-image--cache-order)
-                        rockmacs-image-cache-size))))
-      (dolist (u old) (remhash u rockmacs-image--cache))
-      (setq rockmacs-image--cache-order
-            (butlast rockmacs-image--cache-order (length old))))))
+  (cl-incf rockmacs-image--cache-used (rockmacs-image--entry-bytes url entry))
+  (while (and (> rockmacs-image--cache-used rockmacs-image-cache-bytes)
+              (cdr rockmacs-image--cache-order))
+    (rockmacs-image--cache-drop (car (last rockmacs-image--cache-order)))))
 
 (defun rockmacs-image--placeholders (buffer url)
   "Return (START . END) pairs of placeholders for URL in BUFFER."
@@ -255,7 +270,8 @@ At most `rockmacs-image--parallel' downloads run at once."
   "Forget all cached images."
   (interactive)
   (clrhash rockmacs-image--cache)
-  (setq rockmacs-image--cache-order nil))
+  (setq rockmacs-image--cache-order nil
+        rockmacs-image--cache-used 0))
 
 (provide 'rockmacs-image)
 ;;; rockmacs-image.el ends here

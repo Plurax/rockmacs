@@ -15,7 +15,8 @@ draws the room list. Requires Emacs 30+.
   :load-path "~/dev/rockmacs"
   :defer t
   ;; Commands live in several files; the generated autoloads map each
-  ;; one to the right file (run `make autoloads` once).
+  ;; one to the right file.  Run `make` once (and after updating): it
+  ;; generates them and byte-compiles.
   :init
   (load "rockmacs-autoloads" nil t)
   (keymap-global-set "C-c r" rockmacs-prefix-map)  ; which-key shows the menu
@@ -59,6 +60,7 @@ Alternatively, use your username (or e-mail) and account password. Two-factor co
 | `C-c ?` | show these keys (which-key) |
 | `C-c C-t` | open thread |
 | `C-c C-a` | upload file |
+| `C-y` | yank, or upload the image on the clipboard (a screenshot, say) |
 | `C-c C-w` | copy permalink |
 | `M-p` / `M-n` | previous / next message |
 | `RET` / `mouse-2` / `o` on an image | open full size (`image-mode`) |
@@ -80,7 +82,9 @@ The room list shows avatars: room avatars for channels and groups, and user avat
 
 ## Inline images
 
-Images show inline in graphical Emacs. Set `rockmacs-inline-images` to nil to show `[image: …]` links instead. `rockmacs-image-max-width` and `rockmacs-image-max-height` set the size (default 480×360). Session credentials are only sent to your own server, never to external image hosts.
+Images show inline in graphical Emacs. Set `rockmacs-inline-images` to nil to show `[image: …]` links instead. `rockmacs-image-max-width` and `rockmacs-image-max-height` set the size (default 480×360). Downloaded images are kept in memory up to `rockmacs-image-cache-bytes` (default 32 MiB), oldest dropped first. Session credentials are only sent to your own server, never to external image hosts.
+
+**Pasting images:** with an image on the clipboard (a screenshot, an image copied in a browser), `C-y` in a room shows it in the minibuffer and asks for a description. `RET` uploads it as `Clipboard <date>.png`, `C-g` cancels. If the clipboard also holds text, as when copying spreadsheet cells, `C-y` yanks the text. `M-x yank-media` uploads the image in that case too. This needs graphical Emacs.
 
 ## Architecture
 
@@ -104,7 +108,12 @@ Version switches: history uses `rooms.history` on server ≥ 8.9 and
 ## Development
 
 ```
+make           # autoloads, compile, test
+make autoloads # regenerate rockmacs-autoloads.el
 make compile   # byte-compile, warnings are errors
 make native    # native-compile
 make test      # ERT, offline
+make clean     # remove build output
 ```
+
+Build output (`*.elc`, `rockmacs-autoloads.el`) is not tracked.

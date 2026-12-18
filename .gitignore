@@ -1,0 +1,3 @@
+# build output: `make` regenerates these
+*.elc
+rockmacs-autoloads.el

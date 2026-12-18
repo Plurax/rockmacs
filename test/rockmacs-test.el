@@ -45,6 +45,40 @@
                     (rockmacs-json-encode '((x . "ü") (y . :false))) 'utf-8)
                    "{\"x\":\"ü\",\"y\":false}"))))
 
+(ert-deftest rockmacs-test-http-multibyte ()
+  "Requests stay unibyte: url.el refuses a multibyte request.
+A token from JSON is a multibyte string even when it is ASCII, and
+so is a MIME type from mailcap; joined with UTF-8 bytes of a body
+they used to make the request multibyte."
+  (let* ((login (rockmacs-json-parse "{\"userId\":\"U1\",\"authToken\":\"tok\"}"))
+         (rockmacs--account (rockmacs-account--create
+                             :url "https://chat.example.com" :host "chat.example.com"
+                             :uid (alist-get 'userId login)
+                             :token (alist-get 'authToken login)))
+         (requests nil))
+    (should (multibyte-string-p (rockmacs-account-token rockmacs--account)))
+    (cl-letf (((symbol-function 'url-retrieve)
+               ;; join the parts as `url-http-create-request' does
+               (lambda (&rest _)
+                 (push (concat "POST /x HTTP/1.1\r\n"
+                               (mapconcat (lambda (h) (concat (car h) ": " (cdr h) "\r\n"))
+                                          url-request-extra-headers)
+                               "\r\n" url-request-data)
+                       requests)
+                 nil)))
+      (rockmacs-http-request "POST" "chat.sendMessage"
+                             :body '((message . ((msg . "Grüße ✓")))))
+      (pcase-let ((`(,body . ,ctype)
+                   (rockmacs-http-multipart '(("description" . "Bild ä")) "file" "bäd.png"
+                                            (unibyte-string 137 80 78 71 200 255)
+                                            (decode-coding-string "image/png" 'utf-8))))
+        (rockmacs-http-request "POST" "rooms.media/R1" :raw-body body :content-type ctype)))
+    (should (= (length requests) 2))
+    (dolist (req requests)
+      (should (= (string-bytes req) (length req))))
+    ;; the text is UTF-8, encoded once
+    (should (string-search (encode-coding-string "Grüße ✓" 'utf-8) (cadr requests)))))
+
 (ert-deftest rockmacs-test-version ()
   (rockmacs-test-with-account
     (should (rockmacs-version>= "7.0.0"))
@@ -122,11 +156,135 @@
          (rockmacs-json-parse
           "{\"msg\":\"changed\",\"collection\":\"stream-notify-user\",\"fields\":{\"eventName\":\"U1/subscriptions-changed\",\"args\":[\"updated\",{\"rid\":\"R1\",\"name\":\"general\",\"t\":\"c\",\"unread\":2}]}}"))
         (should (equal (rockmacs-store-unread "R1") '(2 . 0)))
+        ;; user-status is kept only for people we have a DM with
+        (rockmacs-store-put-subscription '((rid . "D1") (name . "bob") (t . "d")))
         (rockmacs-ddp--dispatch
          ddp rockmacs--account
          (rockmacs-json-parse
           "{\"msg\":\"changed\",\"collection\":\"stream-notify-logged\",\"fields\":{\"eventName\":\"user-status\",\"args\":[[\"U2\",\"bob\",2,\"\"]]}}"))
-        (should (eq (gethash "bob" rockmacs-store-presence) 'away))))))
+        (should (eq (gethash "bob" rockmacs-store-presence) 'away))
+        ;; stream-user-presence: event is the uid, args [[username status ...]]
+        (rockmacs-ddp--dispatch
+         ddp rockmacs--account
+         (rockmacs-json-parse
+          "{\"msg\":\"changed\",\"collection\":\"stream-user-presence\",\"id\":\"U2\",\"fields\":{\"uid\":\"U2\",\"eventName\":\"U2\",\"args\":[[\"bob\",1,\"\"]]}}"))
+        (should (eq (gethash "bob" rockmacs-store-presence) 'online))))))
+
+(ert-deftest rockmacs-test-ddp-my-messages ()
+  "__my_messages__ sends [message scope]; rooms we are not in are skipped."
+  (rockmacs-test-with-account
+    (let ((ddp (rockmacs-ddp--create))
+          (rockmacs-store-message-hook nil)
+          (frame "{\"msg\":\"changed\",\"collection\":\"stream-room-messages\",\"id\":\"id\",\"fields\":{\"eventName\":\"__my_messages__\",\"args\":[{\"_id\":\"%s\",\"rid\":\"%s\",\"msg\":\"hi\",\"ts\":{\"$date\":1000},\"u\":{\"username\":\"bob\"}},{\"roomParticipant\":%s,\"roomType\":\"d\"}]}}"))
+      (rockmacs-ddp--register-default-handlers ddp rockmacs--account)
+      (rockmacs-ddp--dispatch ddp rockmacs--account
+                              (rockmacs-json-parse (format frame "m1" "D1" "true")))
+      (should (equal (alist-get 'msg (rockmacs-store-message "D1" "m1")) "hi"))
+      ;; the scope object is not taken for a second message
+      (should-not (gethash nil rockmacs-store-histories))
+      (rockmacs-ddp--dispatch ddp rockmacs--account
+                              (rockmacs-json-parse (format frame "m2" "C9" "false")))
+      (should-not (gethash "C9" rockmacs-store-histories)))))
+
+(ert-deftest rockmacs-test-ddp-subscribe-after-login ()
+  "Streams registered before login wait for it; standard streams are added."
+  (rockmacs-test-with-account
+    (let* ((ddp (rockmacs-ddp--create))
+           (sent nil)
+           (rockmacs-reconnected-hook nil))
+      (setf (rockmacs-account-ddp rockmacs--account) ddp)
+      (cl-letf (((symbol-function 'rockmacs-ddp--send)
+                 (lambda (_ddp obj) (push obj sent)))
+                ((symbol-function 'rockmacs-http-request) #'ignore)
+                ((symbol-function 'rockmacs-store-sync-rooms) #'ignore))
+        ;; an open room buffer reloads before the socket is logged in
+        (rockmacs-ddp-watch-room "R1")
+        (rockmacs-ddp-refresh-presence '("U2"))
+        (should-not sent)
+        (rockmacs-ddp--logged-in ddp rockmacs--account)
+        (let ((subs (mapcar (lambda (m) (cons (alist-get 'name m)
+                                              (aref (alist-get 'params m) 0)))
+                            (seq-filter (lambda (m) (equal (alist-get 'msg m) "sub"))
+                                        sent))))
+          (dolist (want '(("stream-notify-room" . "R1/user-activity")
+                          ("stream-room-messages" . "__my_messages__")
+                          ("stream-notify-user" . "U1/subscriptions-changed")
+                          ("stream-notify-user" . "U1/rooms-changed")
+                          ("stream-user-presence" . "")))
+            (should (member want subs)))
+          ;; the broadcast of everyone's status is not needed
+          (should-not (assoc "stream-notify-logged" subs))
+          (should (= (length subs) 6)))
+        (should (equal (alist-get 'added (aref (alist-get 'params (car sent)) 1))
+                       ["U2"]))
+        ;; a reconnect sends the same subscriptions again, nothing new
+        (let ((before (hash-table-count (rockmacs-ddp-subs ddp))))
+          (setq sent nil)
+          (setf (rockmacs-ddp-ready ddp) nil)
+          (rockmacs-ddp--logged-in ddp rockmacs--account)
+          (should (= (hash-table-count (rockmacs-ddp-subs ddp)) before))
+          (should (= (length sent) 6)))))))
+
+(ert-deftest rockmacs-test-ddp-presence-fallback ()
+  "Without stream-user-presence, user-status is used, for DM partners only."
+  (rockmacs-test-with-account
+    (rockmacs-store-put-subscription '((rid . "D1") (name . "bob") (t . "d")))
+    (rockmacs-store-put-room '((_id . "D1") (t . "d") (uids . ["U1" "U2"])))
+    (let* ((ddp (rockmacs-ddp--create))
+           (sent nil)
+           (changed 0))
+      (setf (rockmacs-account-ddp rockmacs--account) ddp
+            (rockmacs-ddp-ready ddp) t)
+      (cl-letf (((symbol-function 'rockmacs-ddp--send)
+                 (lambda (_ddp obj) (push obj sent)))
+                ((symbol-function 'rockmacs-http-request) #'ignore))
+        (rockmacs-ddp--register-default-handlers ddp rockmacs--account)
+        (rockmacs-ddp-refresh-presence)
+        (let ((id (alist-get 'id (car sent))))
+          ;; later presence subscriptions are closed without error: no fallback
+          (rockmacs-ddp--dispatch ddp rockmacs--account `((msg . "nosub") (id . ,id)))
+          (should-not (rockmacs-ddp--subscribed-p ddp "stream-notify-logged" "user-status"))
+          ;; an older server does not know the stream
+          (rockmacs-ddp--dispatch
+           ddp rockmacs--account
+           `((msg . "nosub") (id . ,id)
+             (error . ((error . 404) (reason . "Subscription 'stream-user-presence' not found"))))))
+        (should (rockmacs-ddp--subscribed-p ddp "stream-notify-logged" "user-status"))
+        (should (equal (alist-get 'name (car sent)) "stream-notify-logged"))
+        (let ((rockmacs-store-rooms-changed-hook (list (lambda () (cl-incf changed)))))
+          (rockmacs-ddp--handle-event ddp "stream-notify-logged" "user-status"
+                                      [["U9" "stranger" 1 ""] ["U2" "bob" 1 ""]])
+          (should (eq (gethash "bob" rockmacs-store-presence) 'online))
+          (should-not (gethash "stranger" rockmacs-store-presence))
+          (should (= changed 1)))))))
+
+(ert-deftest rockmacs-test-presence-fetch ()
+  "users.presence answers only for users not offline."
+  (rockmacs-test-with-account
+    (rockmacs-store-put-subscription '((rid . "D1") (name . "bob") (t . "d")))
+    (rockmacs-store-put-subscription '((rid . "D2") (name . "carol") (t . "d")))
+    (rockmacs-store-put-subscription '((rid . "C1") (name . "general") (t . "c")))
+    (rockmacs-store-put-room '((_id . "D1") (t . "d") (uids . ["U1" "U2"])))
+    ;; no room record: the partner comes from the 1:1 room id
+    (rockmacs-store-put-subscription '((rid . "U1U3") (name . "carol") (t . "d")))
+    (remhash "D2" rockmacs-store-subscriptions)
+    (should (equal (sort (rockmacs-store-dm-partners) :key #'car)
+                   '(("U2" . "bob") ("U3" . "carol"))))
+    (puthash "carol" 'online rockmacs-store-presence)
+    (let (req (changed 0))
+      (cl-letf (((symbol-function 'rockmacs-http-request)
+                 (lambda (_m ep &rest args) (setq req (cons ep args)))))
+        (let ((rockmacs-store-rooms-changed-hook (list (lambda () (cl-incf changed)))))
+          (rockmacs-store-fetch-presence '("U2" "U3"))
+          (should (equal (car req) "users.presence"))
+          (should (equal (alist-get 'ids (plist-get (cdr req) :params)) "U2,U3"))
+          (funcall (plist-get (cdr req) :callback)
+                   '((users . [((_id . "U2") (username . "bob") (status . "away"))])
+                     (full . nil)))
+          (should (eq (gethash "bob" rockmacs-store-presence) 'away))
+          ;; left out of the answer: offline
+          (should (eq (gethash "carol" rockmacs-store-presence) 'offline))
+          (should (= changed 1)))))))
 
 (ert-deftest rockmacs-test-room-buffer ()
   (rockmacs-test-with-account
@@ -191,6 +349,7 @@ Downloads are captured, not performed: each element of FETCHES is
   (declare (indent 1))
   `(let ((rockmacs-image--cache (make-hash-table :test #'equal))
          (rockmacs-image--cache-order nil)
+         (rockmacs-image--cache-used 0)
          (rockmacs-image--queue nil)
          (rockmacs-image--active 0)
          (rockmacs-image--pending (make-hash-table :test #'equal))
@@ -489,6 +648,7 @@ and the disk cache in temporary directory DIR."
   (rockmacs-test-with-account
     (rockmacs-store-put-subscription '((rid . "R1") (name . "bob") (t . "d") (open . t)))
     (rockmacs-store-add-message (rockmacs-test-msg "a" 1000 "bob" "hi there") t)
+    (setf (rockmacs-history-loaded (rockmacs-store-history "R1")) t)
     (let (requests)
       (cl-letf (((symbol-function 'rockmacs-ddp-watch-room) #'ignore)
                 ((symbol-function 'rockmacs-http-request)
@@ -524,6 +684,143 @@ and the disk cache in temporary directory DIR."
                 (should (seq-find (lambda (r) (member (nth 1 r)
                                                       '("im.history")))
                                   requests)))
+            (kill-buffer buf)))))))
+
+(ert-deftest rockmacs-test-image-cache-bytes ()
+  "The image cache is bounded by bytes, oldest first."
+  (rockmacs-test-with-images fetches
+    (let ((rockmacs-image-cache-bytes 2500)
+          (img (lambda (n) (list 'image :type 'png :data (make-string n ?x)))))
+      (rockmacs-image--cache-put "u1" (funcall img 1000))
+      (rockmacs-image--cache-put "u2" (funcall img 1000))
+      (should (= rockmacs-image--cache-used 2004))
+      ;; the third does not fit: the oldest goes
+      (rockmacs-image--cache-put "u3" (funcall img 1000))
+      (should-not (gethash "u1" rockmacs-image--cache))
+      (should (equal rockmacs-image--cache-order '("u3" "u2")))
+      (should (= rockmacs-image--cache-used 2004))
+      ;; storing a URL again replaces it instead of counting it twice
+      (rockmacs-image--cache-put "u2" (funcall img 500))
+      (should (= rockmacs-image--cache-used 1504))
+      ;; an image larger than the limit is still kept, alone
+      (rockmacs-image--cache-put "big" (funcall img 9000))
+      (should (equal rockmacs-image--cache-order '("big")))
+      (rockmacs-image-clear-cache)
+      (should (= rockmacs-image--cache-used 0)))))
+
+;;;; Live messages before the room was opened
+
+(ert-deftest rockmacs-test-room-history-after-live-message ()
+  "A room that so far only got live messages still loads its history."
+  (rockmacs-test-with-account
+    (rockmacs-store-put-subscription '((rid . "R1") (name . "bob") (t . "d") (open . t)))
+    (let ((rockmacs-store-message-hook nil))
+      (rockmacs-store-add-message (rockmacs-test-msg "live" 2000 "bob" "new one")))
+    (let (requests)
+      (cl-letf (((symbol-function 'rockmacs-ddp-watch-room) #'ignore)
+                ((symbol-function 'rockmacs-http-request)
+                 (lambda (m ep &rest args) (push (list m ep args) requests))))
+        (let ((buf (rockmacs-open-room "R1" nil '(display-buffer-same-window))))
+          (unwind-protect
+              (with-current-buffer buf
+                (let ((req (seq-find (lambda (r) (equal (nth 1 r) "im.history")) requests)))
+                  (should req)
+                  (funcall (plist-get (nth 2 req) :callback)
+                           `((messages . [,(rockmacs-test-msg "old" 1000 "bob" "earlier")]))))
+                (should (string-match-p "earlier\\(.\\|\n\\)*new one" (buffer-string)))
+                ;; opened again: nothing more to fetch
+                (setq requests nil)
+                (rockmacs-open-room "R1" nil '(display-buffer-same-window))
+                (should-not (seq-find (lambda (r) (equal (nth 1 r) "im.history")) requests)))
+            (kill-buffer buf)))))))
+
+;;; Pasting images
+
+(defmacro rockmacs-test-with-clipboard (clipboard &rest body)
+  "Run BODY as on a graphical frame whose clipboard holds CLIPBOARD.
+CLIPBOARD is an alist (TYPE . DATA).  Image data must be read with
+`selection-coding-system' off."
+  (declare (indent 1))
+  (let ((cb (make-symbol "clipboard")))
+    `(let ((,cb ,clipboard))
+       (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                 ((symbol-function 'gui-get-selection)
+                  (lambda (_selection type)
+                    (if (eq type 'TARGETS)
+                        (vconcat (mapcar #'car ,cb))
+                      (should-not selection-coding-system)
+                      (alist-get type ,cb)))))
+         ,@body))))
+
+(ert-deftest rockmacs-test-clipboard-image ()
+  "An image is taken from the clipboard only when it offers no text."
+  (let ((png (unibyte-string #x89 ?P ?N ?G 0 #xff)))
+    (rockmacs-test-with-clipboard `((TARGETS) (image/jpeg . "J") (image/png . ,png))
+      (should (equal (rockmacs-room--clipboard-image) (cons "image/png" png))))
+    (rockmacs-test-with-clipboard '((image/bmp . "B") (image/jpeg . "J"))
+      (should (equal (rockmacs-room--clipboard-image) '("image/jpeg" . "J"))))
+    ;; a spreadsheet offers the copied cells as text and as a picture
+    (rockmacs-test-with-clipboard `((UTF8_STRING . "a\tb") (image/png . ,png))
+      (should-not (rockmacs-room--clipboard-image)))
+    ;; bytes as eight-bit characters, and a coding system set for text
+    (let ((selection-coding-system 'utf-8))
+      (rockmacs-test-with-clipboard `((image/png . ,(string-to-multibyte png)))
+        (let ((image (rockmacs-room--clipboard-image)))
+          (should (equal (cdr image) png))
+          (should-not (multibyte-string-p (cdr image))))))
+    (rockmacs-test-with-clipboard '((image/png . ""))
+      (should-not (rockmacs-room--clipboard-image)))
+    (cl-letf (((symbol-function 'display-graphic-p) #'ignore))
+      (should-not (rockmacs-room--clipboard-image)))))
+
+(ert-deftest rockmacs-test-room-yank-image ()
+  "C-y in a room uploads an image from the clipboard, else yanks text."
+  (rockmacs-test-with-account
+    (rockmacs-store-put-subscription '((rid . "R1") (name . "bob") (t . "d") (open . t)))
+    (let ((png (unibyte-string #x89 ?P ?N ?G 0 #xff))
+          requests prompt)
+      (cl-letf (((symbol-function 'rockmacs-ddp-watch-room) #'ignore)
+                ((symbol-function 'rockmacs-http-request)
+                 (lambda (m ep &rest args) (push (list m ep args) requests)))
+                ((symbol-function 'read-string)
+                 (lambda (p &rest _) (setq prompt p) "my screen")))
+        (let ((buf (rockmacs-open-room "R1" nil '(display-buffer-same-window))))
+          (unwind-protect
+              (with-current-buffer buf
+                (should (eq (key-binding (kbd "C-y")) 'rockmacs-room-yank))
+                (should (assoc "image/.*" yank-media--registered-handlers))
+                (setq requests nil)
+                (rockmacs-test-with-clipboard `((image/png . ,png))
+                  (call-interactively #'rockmacs-room-yank))
+                (should (string-match-p "\\`Upload Clipboard [-0-9 ]+\\.png (6 B)" prompt))
+                (pcase-let ((`(,method ,ep ,args) (car requests)))
+                  (should (equal (list method ep) '("POST" "rooms.media/R1")))
+                  (let ((body (plist-get args :raw-body)))
+                    (should-not (multibyte-string-p body))
+                    (should (string-search "Content-Type: image/png" body))
+                    (should (string-search png body)))
+                  (funcall (plist-get args :callback) '((file (_id . "F1")))))
+                (pcase-let ((`(,_ ,ep ,args) (car requests)))
+                  (should (equal ep "rooms.mediaConfirm/R1/F1"))
+                  (should (equal (alist-get 'description (plist-get args :body)) "my screen")))
+                ;; text on the clipboard: an ordinary yank
+                (setq requests nil)
+                (let ((kill-ring (list "hello"))
+                      (interprogram-paste-function nil))
+                  (let ((kill-ring-yank-pointer kill-ring))
+                    (rockmacs-test-with-clipboard '((UTF8_STRING . "hello"))
+                      (goto-char (point-max))
+                      (call-interactively #'rockmacs-room-yank))))
+                (should (equal (rockmacs-room--input) "hello"))
+                ;; `yank' ignores the clipboard here, and so does C-y
+                (let ((kill-ring (list " again"))
+                      (interprogram-paste-function nil)
+                      (select-enable-clipboard nil))
+                  (let ((kill-ring-yank-pointer kill-ring))
+                    (rockmacs-test-with-clipboard `((image/png . ,png))
+                      (call-interactively #'rockmacs-room-yank))))
+                (should (equal (rockmacs-room--input) "hello again"))
+                (should-not requests))
             (kill-buffer buf)))))))
 
 ;;; rockmacs-test.el ends here

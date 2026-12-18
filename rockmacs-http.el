@@ -22,6 +22,21 @@
   :type 'boolean
   :group 'rockmacs)
 
+(defun rockmacs-http--bytes (string)
+  "Return STRING as a unibyte string, UTF-8 encoded if it is multibyte.
+url.el joins the request line, headers and body into one string and
+refuses it if that comes out multibyte.  One multibyte part is
+enough, even a pure ASCII one: strings from `json-parse-string' (the
+session token) or from mailcap (MIME types) are multibyte, and
+joined with UTF-8 bytes of a body they turn it multibyte."
+  ;; no NOCOPY: with it, a pure ASCII string comes back still multibyte
+  (if (multibyte-string-p string) (encode-coding-string string 'utf-8) string))
+
+(defun rockmacs-http--header-bytes (headers)
+  "Return the alist HEADERS with unibyte names and values."
+  (mapcar (lambda (h) (cons (rockmacs-http--bytes (car h)) (rockmacs-http--bytes (cdr h))))
+          headers))
+
 (defun rockmacs-json-parse (string)
   "Parse JSON STRING with the native parser."
   (json-parse-string string :object-type 'alist :array-type 'array
@@ -29,9 +44,8 @@
 
 (defun rockmacs-json-encode (object)
   "Serialize OBJECT to a UTF-8 encoded unibyte JSON string."
-  (encode-coding-string (json-serialize object :null-object :null
-                                        :false-object :false)
-                        'utf-8 t))
+  (rockmacs-http--bytes (json-serialize object :null-object :null
+                                        :false-object :false)))
 
 (defvar-local rockmacs-http--own-request nil
   "Non-nil in `url-retrieve' buffers of rockmacs requests.")
@@ -90,10 +104,12 @@ retried up to RETRIES times."
                       (when params (concat "?" (rockmacs-http--query params)))))
          (url-request-method method)
          (url-request-extra-headers
-          (append (rockmacs-http-headers auth)
-                  (cond (raw-body `(("Content-Type" . ,content-type)))
-                        (body '(("Content-Type" . "application/json"))))))
-         (url-request-data (or raw-body (and body (rockmacs-json-encode body))))
+          (rockmacs-http--header-bytes
+           (append (rockmacs-http-headers auth)
+                   (cond (raw-body `(("Content-Type" . ,content-type)))
+                         (body '(("Content-Type" . "application/json")))))))
+         (url-request-data (if raw-body (rockmacs-http--bytes raw-body)
+                             (and body (rockmacs-json-encode body))))
          (errback (or errback (apply-partially #'rockmacs-http--default-errback
                                                endpoint))))
     (when rockmacs-http-debug (message "Rockmacs: %s %s" method url))
@@ -160,9 +176,9 @@ keyword arguments for a possible retry."
   "Build a multipart/form-data body.
 FIELDS is an alist of extra text fields.  FILE-FIELD names the file
 part, FILE-NAME its name, FILE-BYTES the unibyte content, MIME its
-type.  Returns (BODY . CONTENT-TYPE)."
-  (let* ((boundary (concat "rockmacs" (rockmacs-random-id 24)))
-         (enc (lambda (s) (encode-coding-string s 'utf-8 t)))
+type.  Returns (BODY . CONTENT-TYPE), BODY a unibyte string."
+  (let* ((boundary (rockmacs-http--bytes (concat "rockmacs" (rockmacs-random-id 24))))
+         (enc #'rockmacs-http--bytes)
          (body
           (concat
            (mapconcat
@@ -173,9 +189,10 @@ type.  Returns (BODY . CONTENT-TYPE)."
                       (funcall enc (cdr f)) "\r\n"))
             fields "")
            "--" boundary "\r\n"
-           "Content-Disposition: form-data; name=\"" file-field
+           "Content-Disposition: form-data; name=\"" (funcall enc file-field)
            "\"; filename=\"" (funcall enc file-name) "\"\r\n"
-           "Content-Type: " mime "\r\n\r\n"
+           ;; MIME types from mailcap are multibyte strings
+           "Content-Type: " (funcall enc mime) "\r\n\r\n"
            file-bytes "\r\n"
            "--" boundary "--\r\n")))
     (cons body (concat "multipart/form-data; boundary=" boundary))))
@@ -196,10 +213,11 @@ is called with no arguments on failure."
          (url-request-data nil)
          (url-request-extra-headers
           (when (rockmacs-http-own-url-p url)
-            `(,@(rockmacs-http-headers t)
-              ("Cookie" . ,(format "rc_uid=%s; rc_token=%s"
-                                   (rockmacs-account-uid acct)
-                                   (rockmacs-account-token acct)))))))
+            (rockmacs-http--header-bytes
+             `(,@(rockmacs-http-headers t)
+               ("Cookie" . ,(format "rc_uid=%s; rc_token=%s"
+                                    (rockmacs-account-uid acct)
+                                    (rockmacs-account-token acct))))))))
     (rockmacs-http--retrieve
      url
      (lambda (status)
